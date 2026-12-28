@@ -1,885 +1,478 @@
 #!/usr/bin/env python3
-"""
-Suno API Generation Script
-
-Reads song markdown files from docs/songs/ and submits them to the Suno API.
-Auth token and config are read from .env file.
-
-Supports two auth modes:
-  1. SUNO_COOKIE (recommended) — auto-refreshes the JWT from Clerk. Set once,
-     valid for days/weeks. Copy cookies from browser DevTools.
-     Optionally also set SUNO_SESSION_ID (or SESSION_ID) to use direct
-     session token minting (the "Automatic token maintenance and keep-alive"
-     pattern from https://github.com/SunoAI-API/Suno-API).
-  2. SUNO_AUTH_TOKEN (fallback) — manual JWT from browser. Expires hourly.
-
-Also supports proactive keep-alive mode:
-    python generate.py --keep-alive
-    python generate.py --keep-alive --keep-interval 10
-
-Usage:
-    python generate.py docs/songs/my-song.md
-    python generate.py docs/songs/my-song.md --dry-run
-    python generate.py docs/songs/my-song.md --version v5.5
- """
+"""Generate songs from repository markdown through the official MCP servers."""
 
 import argparse
+import asyncio
 import json
 import os
 import re
 import sys
 import time
-import base64
+import uuid
+import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict
+from urllib.parse import parse_qs, urlsplit
 
-try:
-    import requests
-except ImportError:
-    print("Missing 'requests' library. Install with: pip install requests")
-    sys.exit(1)
-
-try:
-    from dotenv import load_dotenv
-except ImportError:
-    # Manual .env loading fallback
-    load_dotenv = None
+ROOT = Path(__file__).resolve().parent
+SERVERS = {"suno": "https://api.suno.com/mcp", "ace": "https://acemusic.ai/mcp"}
+CALLBACK_PORT = 8765
 
 
 def load_env():
-    """Load environment variables from .env file."""
-    env_path = Path(__file__).parent / ".env"
-    if load_dotenv:
-        load_dotenv(env_path)
-    elif env_path.exists():
-        for line in env_path.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                os.environ.setdefault(key.strip(), value.strip())
-
-
-def extract_session_from_cookie(cookie: str) -> str:
-    """Extract the __session JWT directly from the cookie string."""
-    import re
-    sessions = re.findall(r"__session=([^;]+)", cookie)
-    if not sessions:
-        raise Exception("No __session cookie found.")
-    # Use the last session value (most recent if duplicates exist)
-    return sessions[-1]
-
-
-def extract_session_id_from_cookie(cookie: str) -> Optional[str]:
-    """Best-effort extraction of Clerk session id (sess_...) from cookie string."""
-    matches = re.findall(r"(?:__session|session|sess)[=:]?([A-Za-z0-9_.-]{10,})", cookie)
-    for m in matches:
-        if m.startswith("sess_"):
-            return m
-    return None
-
-
-def get_fresh_token_from_cookie(cookie: str, session_id: Optional[str] = None) -> tuple[str, Optional[str]]:
-    """Exchange Suno cookies for a fresh JWT via Clerk (supports keep-alive style maintenance).
-
-    When session_id is provided (or discoverable), prefers the explicit token mint endpoint
-    POST /v1/client/sessions/{session_id}/tokens -- this is the mechanism behind
-    "Automatic token maintenance and keep-alive" in projects like SunoAI-API/Suno-API.
-    It also returns Set-Cookie headers which can extend/rotate the underlying cookies.
-
-    Falls back to the sessions list endpoint (GET /v1/client) which works with just COOKIE.
-
-    Returns:
-        (jwt, set_cookie_header_or_None)
-    """
-    headers = {
-        "Cookie": cookie,
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-    }
-    set_cookie = None
-    jwt = None
-
-    sid = session_id or extract_session_id_from_cookie(cookie)
-
-    if sid:
-        try:
-            url = f"https://clerk.suno.com/v1/client/sessions/{sid}/tokens?_clerk_js_version=4.72.0-snapshot.vc141245"
-            resp = requests.post(url, headers=headers, timeout=30)
-            if resp.status_code == 200:
-                jwt = resp.json().get("jwt")
-                set_cookie = resp.headers.get("Set-Cookie")
-                if set_cookie:
-                    print("  (Clerk keep-alive: received Set-Cookie update)")
-        except Exception as e:
-            print(f"  Session token mint failed, will fallback: {e}")
-
-    if not jwt:
-        # Discovery / fallback via client sessions list
-        url = "https://clerk.suno.com/v1/client?_clerk_js_version=4.72.2"
-        resp = requests.get(url, headers=headers, timeout=30)
-        if resp.status_code != 200:
-            raise Exception(f"Clerk API returned {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-        sessions = data.get("response", {}).get("sessions", [])
-        if not sessions:
-            raise Exception("No sessions found in Clerk response. Cookie may be invalid.")
-        sess = sessions[0]
-        jwt = sess.get("last_active_token", {}).get("jwt")
-        if not jwt:
-            raise Exception("No JWT found in Clerk session. Cookie may be expired.")
-        set_cookie = resp.headers.get("Set-Cookie")
-        # Log discovered sid so user can set SUNO_SESSION_ID for future explicit mints/keep-alive
-        discovered = sess.get("id")
-        if discovered and not session_id:
-            print(f"  (discovered session id {discovered}; set SUNO_SESSION_ID to use direct mint)")
-
-    if not jwt:
-        raise Exception("Failed to obtain JWT from Clerk.")
-    return jwt, set_cookie
-
-
-def get_auth_token() -> tuple[str, bool]:
-    """Get the best available auth token.
-
-    Returns:
-        (token, is_auto_refreshed)
-        is_auto_refreshed is True when the token was just fetched from
-        Clerk using SUNO_COOKIE (never expires during this call).
-    """
-    cookie = os.environ.get("SUNO_COOKIE", "")
-    session_id = os.environ.get("SUNO_SESSION_ID", "") or os.environ.get("SESSION_ID", "")
-    manual_token = os.environ.get("SUNO_AUTH_TOKEN", "")
-
-    if cookie:
-        # Try Clerk API first (auto-refresh). Supports the /sessions/{id}/tokens keep-alive style.
-        try:
-            token, set_cookie = get_fresh_token_from_cookie(cookie, session_id or None)
-            if set_cookie:
-                # We intentionally do not auto-write .env here (would be surprising in CLI).
-                # User can re-run scripts/set-suno-cookies with an updated value if Clerk rotated cookies.
-                pass
-            return token, True
-        except Exception as e:
-            print(f"Clerk refresh failed: {e}")
-            # Fall back to extracting __session JWT directly from cookie
-            try:
-                token = extract_session_from_cookie(cookie)
-                print("Using __session JWT directly from cookie")
-                return token, False
-            except Exception as e2:
-                print(f"Direct session extraction failed: {e2}")
-            if manual_token:
-                print("Falling back to SUNO_AUTH_TOKEN")
-                return manual_token, False
-            raise
-
-    if manual_token:
-        return manual_token, False
-
-    print("ERROR: No authentication available.")
-    print("\nRecommended (auto-refresh, set once):")
-    print("  1. Open Suno in Chrome → DevTools → Network")
-    print("  2. Click anything, find a request to studio-api.prod.suno.com")
-    print("  3. Right-click → Copy → Copy as cURL (bash)")
-    print("  4. Extract the Cookie header and run:")
-    print("     scripts/set-suno-cookies 'cookie=value; ...'")
-    print("\nAlternative (manual, expires hourly):")
-    print("  1. Run DevTools snippet (scripts/suno-token-snippet.js)")
-    print("  2. Click anything on Suno to copy token")
-    print("  3. Run: scripts/set-suno-token")
-    sys.exit(1)
-
-
-def check_token_expiry(token: str) -> dict:
-    """Decode JWT payload and check expiration."""
+    """Load the REST generator's optional project environment file."""
     try:
-        # JWT is header.payload.signature - decode the payload
-        payload_b64 = token.split(".")[1]
-        # Add padding
-        payload_b64 += "=" * (4 - len(payload_b64) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-        exp = payload.get("exp", 0)
-        now = time.time()
-        remaining = exp - now
-        if remaining <= 0:
-            print(f"WARNING: Token EXPIRED {abs(remaining) / 60:.0f} minutes ago!")
-            print("\nQuick refresh:")
-            print("  Auto (recommended): scripts/set-suno-cookies 'your-cookies...'")
-            print("  Manual: scripts/set-suno-token")
-            return {"expired": True, "payload": payload}
-        elif remaining < 300:  # Less than 5 minutes
-            print(f"WARNING: Token expires in {remaining:.0f} seconds!")
-            print("  Tip: switch to cookie auth with scripts/set-suno-cookies")
-        else:
-            print(f"Token valid for {remaining / 60:.0f} more minutes")
-        return {"expired": False, "payload": payload}
-    except Exception as e:
-        print(f"Could not decode token: {e}")
-        return {"expired": False, "payload": {}}
-
-
-def keep_alive_loop(interval_seconds: int = 5):
-    """Automatic token maintenance and keep-alive loop.
-
-    Replicates the spirit of SunoAI-API/Suno-API "Automatic token maintenance and keep-alive":
-    proactively mint fresh JWTs on a short interval using Clerk's session token endpoint
-    (when SUNO_SESSION_ID is available) or the client sessions endpoint.
-
-    This ensures a long-running process (or dedicated maintenance daemon) never sees
-    an expired token. It also exercises the Clerk endpoints which can help maintain
-    cookie/session lifetime.
-
-    Start with:
-        python generate.py --keep-alive
-        # or with custom interval
-        python generate.py --keep-alive --poll-timeout 5   # reuse flag for interval (hack)
-    """
-    load_env()
-    cookie = os.environ.get("SUNO_COOKIE", "")
-    session_id = (
-        os.environ.get("SUNO_SESSION_ID", "")
-        or os.environ.get("SESSION_ID", "")
-        or extract_session_id_from_cookie(cookie)
-    )
-    if not cookie:
-        print("ERROR: SUNO_COOKIE (or SESSION_ID + COOKIE) required for --keep-alive")
-        sys.exit(1)
-
-    print("🔄 Starting automatic token keep-alive (from Suno-API pattern). Press Ctrl-C to stop.")
-    print(f"   Interval: {interval_seconds}s | session_id: {'yes' if session_id else 'no (using fallback)'}")
-    print("   This keeps JWTs fresh without needing manual SUNO_AUTH_TOKEN refreshes.")
-
-    while True:
-        try:
-            token, set_cookie = get_fresh_token_from_cookie(cookie, session_id)
-            # Use latest cookie for subsequent iterations if Clerk rotated any
-            if set_cookie:
-                # set_cookie is typically a delta like "name=val; Path=..."; for loop we can
-                # append/override into our cookie string heuristically (simple strategy)
-                # For full correctness a real cookie jar would be used; here we just log.
-                print("   ✓ JWT refreshed + Clerk Set-Cookie received (session kept warm)")
-            else:
-                print("   ✓ JWT refreshed")
-            # Light validation (no noisy print)
-            try:
-                payload_b64 = token.split(".")[1]
-                payload_b64 += "=" * (4 - len(payload_b64) % 4)
-                payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-                exp = payload.get("exp", 0)
-                remaining_min = max(0, int((exp - time.time()) / 60))
-                print(f"     token valid ~{remaining_min} min")
-            except Exception:
-                pass
-        except Exception as e:
-            print(f"   ✗ Keep-alive error: {e}")
-        time.sleep(interval_seconds)
-
-
-# Suno model versions (from /api/generate/v2-web/models or similar)
-# name -> external_key for the "mv" field
-MODEL_VERSIONS = {
-    "v5.5": "chirp-fenix",
-    "v5": "chirp-crow",
-    "v4.5+": "chirp-bluejay",
-    "v4.5": "chirp-auk",
-    "v4.5-all": "chirp-auk-turbo",
-    "v4": "chirp-v4",
-    "v3.5": "chirp-v3-5",
-    "v3": "chirp-v3-0",
-    "v2": "chirp-v2-xxl-alpha",
-}
-
-
-def resolve_model_version(version: Optional[str]) -> str:
-    """Resolve a friendly model version name (v5.5, v5, ...) or external key to the mv value."""
-    if not version:
-        return os.environ.get("SUNO_MODEL", "chirp-crow")
-    v = version.strip().lower().lstrip("v")
-    # direct key passthrough
-    if version.strip().lower().startswith("chirp-"):
-        return version.strip()
-    # aliases (allow "5.5", "5", "fenix", "4.5+", etc.)
-    aliases = {
-        "5.5": "chirp-fenix",
-        "fenix": "chirp-fenix",
-        "5": "chirp-crow",
-        "crow": "chirp-crow",
-        "4.5+": "chirp-bluejay",
-        "bluejay": "chirp-bluejay",
-        "4.5": "chirp-auk",
-        "auk": "chirp-auk",
-        "4.5-all": "chirp-auk-turbo",
-        "auk-turbo": "chirp-auk-turbo",
-        "4": "chirp-v4",
-        "3.5": "chirp-v3-5",
-        "3": "chirp-v3-0",
-        "2": "chirp-v2-xxl-alpha",
-    }
-    if v in aliases:
-        return aliases[v]
-    # unknown: pass through (API may reject or accept)
-    return version.strip()
-
-
-def parse_song_md(filepath: str) -> dict:
-    """Parse a song markdown file into API-ready fields."""
-    content = Path(filepath).read_text(encoding="utf-8")
-
-    # Extract title from H1
-    title_match = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
-    title = title_match.group(1).strip() if title_match else Path(filepath).stem
-
-    # Extract style prompt (first code block after ## Style Prompt)
-    style_match = re.search(r"## Style Prompt\s*\n+```\n(.*?)\n```", content, re.DOTALL)
-    tags = style_match.group(1).strip() if style_match else ""
-
-    # Extract lyrics (code block after ## Lyrics)
-    lyrics_match = re.search(r"## Lyrics\s*\n+```\n(.*?)\n```", content, re.DOTALL)
-    lyrics = lyrics_match.group(1).strip() if lyrics_match else ""
-
-    # Extract negative tags from Details table if present
-    negative_tags = ""
-    # Check style prompt for "no ..." patterns to also populate negative_tags
-    no_patterns = re.findall(r"no\s+([^,\n]+)", tags, re.IGNORECASE)
-    if no_patterns:
-        negative_tags = ", ".join(p.strip() for p in no_patterns)
-
-    # Extract BPM from Details table
-    bpm_match = re.search(r"\*\*BPM\*\*\s*\|\s*(\d+)", content)
-    bpm = int(bpm_match.group(1)) if bpm_match else None
-
-    return {
-        "title": title,
-        "tags": tags,
-        "negative_tags": negative_tags,
-        "prompt": lyrics,  # Suno calls lyrics "prompt" in the API
-        "bpm": bpm,
-    }
-
-
-def generate_browser_token() -> str:
-    """Generate a browser token matching Suno's format."""
-    timestamp = int(time.time() * 1000)
-    token_data = json.dumps({"timestamp": timestamp})
-    encoded = base64.b64encode(token_data.encode()).decode()
-    return json.dumps({"token": encoded})
-
-
-def download_clip(clip_id: str, song_slug: str, clip_num: int) -> Optional[str]:
-    """Download an mp3 from the Suno CDN. Returns the local file path or None."""
-    cdn_url = f"https://cdn1.suno.ai/{clip_id}.mp3"
-    downloads_dir = Path(__file__).parent / "downloads"
-    downloads_dir.mkdir(exist_ok=True)
-
-    filename = f"{song_slug}-clip{clip_num}-{clip_id[:8]}.mp3"
-    filepath = downloads_dir / filename
-
-    print(f"  Downloading clip {clip_num}: {cdn_url}")
-    try:
-        resp = requests.get(cdn_url, timeout=120, stream=True)
-        if resp.status_code == 200:
-            with open(filepath, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    f.write(chunk)
-            size_mb = filepath.stat().st_size / (1024 * 1024)
-            print(f"    Saved: {filepath} ({size_mb:.1f} MB)")
-            return str(filepath)
-        else:
-            print(f"    Download failed: HTTP {resp.status_code}")
-            return None
-    except Exception as e:
-        print(f"    Download error: {e}")
-        return None
-
-
-def append_generation_links(
-    filepath: str,
-    generation_id: str,
-    clips: list[dict],
-    downloaded: Optional[Dict[str, str]] = None,
-):
-    """Append generation links to the song markdown file under ## Generations.
-
-    Args:
-        filepath: Path to the song markdown file.
-        generation_id: The generation UUID.
-        clips: List of clip dicts from the API response.
-        downloaded: Optional mapping of clip_id -> local file path.
-    """
-    content = Path(filepath).read_text(encoding="utf-8")
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    downloaded = downloaded or {}
-
-    # Build the new entry
-    lines = []
-    lines.append(f"- **{timestamp}** (gen `{generation_id[:8]}`):")
-    for i, clip in enumerate(clips):
-        clip_id = clip.get("id", "unknown")
-        url = f"https://suno.com/song/{clip_id}"
-        local = downloaded.get(clip_id)
-        if local:
-            rel_path = os.path.relpath(local, Path(filepath).parent)
-            lines.append(
-                f"  - [Clip {i + 1}]({url}) | [{Path(local).name}]({rel_path})"
-            )
-        else:
-            lines.append(f"  - [Clip {i + 1}]({url})")
-    entry = "\n".join(lines)
-
-    # Check if ## Generations section already exists
-    gen_match = re.search(r"^## Generations\s*$", content, re.MULTILINE)
-    if gen_match:
-        # Append to existing section
-        insert_pos = gen_match.end()
-        content = content[:insert_pos] + "\n\n" + entry + content[insert_pos:]
+        from dotenv import load_dotenv
+    except ImportError:
+        env_path = ROOT / ".env"
+        if env_path.exists():
+            for line in env_path.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, _, value = line.partition("=")
+                    os.environ.setdefault(key.strip(), value.strip())
     else:
-        # Add new section at the end of the file
+        load_dotenv(ROOT / ".env")
+
+
+def parse_song_md(filepath):
+    content = Path(filepath).read_text(encoding="utf-8")
+    title = re.search(r"^#\s+(.+)$", content, re.M)
+    style = re.search(r"## Style Prompt\s*\n+```\n(.*?)\n```", content, re.S)
+    lyrics = re.search(r"## Lyrics\s*\n+```\n(.*?)\n```", content, re.S)
+    tags = style.group(1).strip() if style else ""
+    bpm = re.search(r"\*\*BPM\*\*\s*\|\s*(\d+)", content)
+    return {"title": title.group(1).strip() if title else Path(filepath).stem,
+            "tags": tags, "prompt": lyrics.group(1).strip() if lyrics else "",
+            "negative_tags": ", ".join(p.strip() for p in re.findall(r"\bno\s+([^,\n]+)", tags, re.I)),
+            "bpm": int(bpm.group(1)) if bpm else None}
+
+
+class OAuthStorage:
+    def __init__(self, provider):
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "suno-generate"
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(base, 0o700)
+        self.path = base / f"{provider}.json"
+
+    def read(self):
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def save(self, key, value):
+        data = self.read()
+        data[key] = value.model_dump(mode="json")
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as output:
+            json.dump(data, output)
+
+    async def get_tokens(self):
+        from mcp.shared.auth import OAuthToken
+        data = self.read().get("tokens")
+        return OAuthToken.model_validate(data) if data else None
+
+    async def set_tokens(self, tokens):
+        self.save("tokens", tokens)
+
+    async def get_client_info(self):
+        from mcp.shared.auth import OAuthClientInformationFull
+        data = self.read().get("client")
+        return OAuthClientInformationFull.model_validate(data) if data else None
+
+    async def set_client_info(self, client_info):
+        self.save("client", client_info)
+
+
+class Login:
+    def __init__(self):
+        self.server = None
+        self.result = asyncio.get_running_loop().create_future()
+
+    async def redirect(self, url):
+        async def handler(reader, writer):
+            request = await reader.readline()
+            try:
+                target = request.decode("ascii").split()[1]
+                query = parse_qs(urlsplit(target).query)
+                code = query.get("code", [None])[0]
+                if code and not self.result.done():
+                    self.result.set_result((code, query.get("state", [None])[0]))
+                    message = b"Sign-in received. You may close this window."
+                else:
+                    message = b"Sign-in did not return an authorization code."
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(message)).encode() + b"\r\nConnection: close\r\n\r\n" + message)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        self.server = await asyncio.start_server(handler, "127.0.0.1", CALLBACK_PORT)
+        print(f"Open this authorization URL: {url}", flush=True)
+        webbrowser.open(url)
+
+    async def callback(self):
+        return await asyncio.wait_for(self.result, 300)
+
+    async def close(self):
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+
+
+class MCPToolRejected(RuntimeError):
+    """The MCP server explicitly rejected a tool call."""
+
+
+def tool_result(result):
+    if result.isError:
+        text = " ".join(getattr(c, "text", "") for c in result.content).strip()
+        if not text and result.structuredContent is not None:
+            text = json.dumps(result.structuredContent, ensure_ascii=False)
+        raise MCPToolRejected("MCP tool rejected request: " + (text or "no reason provided"))
+    if result.structuredContent is not None:
+        return result.structuredContent
+    for block in result.content:
+        text = getattr(block, "text", "")
+        try:
+            return json.loads(text)
+        except (ValueError, TypeError):
+            match = re.search(r"```json\s*(.*?)\s*```", text, re.S)
+            if match:
+                return json.loads(match.group(1))
+    raise RuntimeError("MCP tool returned no structured JSON result")
+
+
+def ace_arguments(song, model):
+    args = {"style": song["tags"], "title": song["title"], "lyrics": song["prompt"]}
+    if model:
+        args["model"] = model
+    return args
+
+
+def suno_arguments(song, model, key):
+    args = {"style": song["tags"], "title": song["title"], "lyrics": song["prompt"],
+            "idempotency_key": key}
+    if song["negative_tags"]:
+        args["negative_style"] = song["negative_tags"]
+    if model:
+        args["model"] = model
+    return args
+
+
+def entries(filepath):
+    content = Path(filepath).read_text(encoding="utf-8")
+    section = re.search(r"^## Generations\s*$([\s\S]*?)(?=^## |\Z)", content, re.M)
+    if not section:
+        return []
+    return [s for s in re.split(r"(?=^- \*\*)", section.group(1), flags=re.M) if s.strip()]
+
+
+def recorded_ids(filepath, provider):
+    newest_date = datetime.min
+    newest_ids = []
+    for entry in entries(filepath):
+        if provider == "ace":
+            ids = re.findall(r"`(so_[A-Za-z0-9_-]+)`", entry)
+        else:
+            ids = re.findall(r"suno\.com/song/([0-9a-fA-F-]{36})", entry)
+        if not ids:
+            continue
+        match = re.match(r"- \*\*(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\*\*", entry)
+        try:
+            date = datetime.fromisoformat(match.group(1)) if match else datetime.min
+        except ValueError:
+            date = datetime.min
+        if not newest_ids or date > newest_date:
+            newest_date = date
+            newest_ids = list(dict.fromkeys(ids))
+    return newest_ids
+
+
+def store_generation(filepath, entry, find_existing=None):
+    path = Path(filepath)
+    content = path.read_text(encoding="utf-8")
+    section = re.search(r"^## Generations\s*$", content, re.M)
+    if section:
+        end = re.search(r"^## ", content[section.end():], re.M)
+        section_end = section.end() + end.start() if end else len(content)
+        old = find_existing(content, section.end(), section_end) if find_existing else None
+        if old:
+            content = content[:old.start()] + entry + content[old.end():]
+        else:
+            content = content[:section.end()] + "\n\n" + entry + content[section.end():]
+    else:
         content = content.rstrip() + "\n\n## Generations\n\n" + entry + "\n"
-
-    Path(filepath).write_text(content, encoding="utf-8")
-    print(f"\nUpdated {filepath} with generation links")
-    for i, clip in enumerate(clips):
-        clip_id = clip.get("id", "unknown")
-        local = downloaded.get(clip_id)
-        extra = f" -> {local}" if local else ""
-        print(f"  Clip {i + 1}: https://suno.com/song/{clip_id}{extra}")
+    path.write_text(content, encoding="utf-8")
 
 
-def submit_to_suno(song: dict, dry_run: bool = False, model_version: Optional[str] = None) -> dict:
-    """Submit a song to the Suno API."""
-    auth_token, is_auto = get_auth_token()
-    device_id = os.environ.get("SUNO_DEVICE_ID", "")
-    model = resolve_model_version(model_version) if model_version else os.environ.get("SUNO_MODEL", "chirp-crow")
-    api_url = os.environ.get("SUNO_API_URL", "https://studio-api-prod.suno.com")
-
-    if is_auto:
-        print("Using auto-refreshed token from cookies")
-    else:
-        # Check token expiry for manual tokens
-        token_info = check_token_expiry(auth_token)
-        if token_info["expired"]:
-            print("Cannot proceed with expired token.")
-            print("\nTo refresh:")
-            print("  Auto: scripts/set-suno-cookies 'your-cookies...'")
-            print("  Manual: scripts/set-suno-token")
-            sys.exit(1)
-
-    import uuid
-
-    # Build request body matching browser request
-    body = {
-        "token": None,
-        "generation_type": "TEXT",
-        "title": song["title"],
-        "tags": song["tags"],
-        "negative_tags": song["negative_tags"],
-        "mv": model,
-        "prompt": song["prompt"],
-        "make_instrumental": False,
-        "user_uploaded_images_b64": None,
-        "metadata": {
-            "web_client_pathname": "/create",
-            "is_max_mode": False,
-            "is_mumble": False,
-            "create_mode": "custom",
-            "disable_volume_normalization": False,
-        },
-        "override_fields": [],
-        "cover_clip_id": None,
-        "cover_start_s": None,
-        "cover_end_s": None,
-        "persona_id": None,
-        "artist_clip_id": None,
-        "artist_start_s": None,
-        "artist_end_s": None,
-        "continue_clip_id": None,
-        "continued_aligned_prompt": None,
-        "continue_at": None,
-        "transaction_uuid": str(uuid.uuid4()),
-    }
-
-    # Generate browser-token with current timestamp
-    import base64
-    timestamp = int(time.time() * 1000)
-    browser_token_payload = json.dumps({"timestamp": timestamp})
-    browser_token = base64.urlsafe_b64encode(browser_token_payload.encode()).decode().rstrip("=")
-
-    headers = {
-        "Authorization": f"Bearer {auth_token}",
-        "browser-token": json.dumps({"token": browser_token}),
-        "Device-Id": device_id,
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-        "Referer": "https://suno.com/",
-        "Origin": "https://suno.com",
-        "Accept": "*/*",
-        "sec-ch-ua": '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"macOS"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "same-site",
-    }
-
-    endpoint = f"{api_url}/api/generate/v2-web/"
-
-    if dry_run:
-        print("\n=== DRY RUN ===")
-        print(f"POST {endpoint}")
-        print(f"\nTitle: {body['title']}")
-        print(f"Model: {body['mv']}")
-        print(f"Tags: {body['tags'][:100]}...")
-        print(f"Negative tags: {body['negative_tags']}")
-        print(f"Lyrics length: {len(body['prompt'])} chars")
-        print(f"\nFull body ({len(json.dumps(body))} bytes):")
-        print(json.dumps(body, indent=2, ensure_ascii=False)[:2000])
-        if len(json.dumps(body)) > 2000:
-            print("... (truncated)")
-        return {"dry_run": True}
-
-    print(f"\nSubmitting '{song['title']}' to Suno API...")
-    print(f"  Model: {model}")
-    print(f"  Tags: {song['tags'][:80]}...")
-    print(f"  Lyrics: {len(song['prompt'])} chars")
-
-    response = requests.post(endpoint, json=body, headers=headers, timeout=60)
-
-    if response.status_code == 200:
-        data = response.json()
-        print(f"\nGeneration submitted successfully!")
-        print(f"  Generation ID: {data.get('id')}")
-        clips = data.get("clips", [])
-        for i, clip in enumerate(clips):
-            print(f"  Clip {i + 1}: {clip.get('id')} (status: {clip.get('status')})")
-        return data
-    else:
-        print(f"\nERROR: API returned {response.status_code}")
-        print(f"Response: {response.text[:500]}")
-        return {"error": response.status_code, "body": response.text}
+def download_file(session, url, target):
+    target.parent.mkdir(exist_ok=True)
+    with session.get(url, stream=True, timeout=300) as response:
+        response.raise_for_status()
+        with target.open("wb") as output:
+            for chunk in response.iter_content(chunk_size=65536):
+                if chunk:
+                    output.write(chunk)
 
 
-def poll_status(generation_id: str, clip_ids: list[str], timeout: int = 600):
-    """Poll for generation completion."""
-    api_url = os.environ.get("SUNO_API_URL", "https://studio-api-prod.suno.com")
-    device_id = os.environ.get("SUNO_DEVICE_ID", "")
-    cookie = os.environ.get("SUNO_COOKIE", "")
-
-    # Poll using the feed endpoint
-    ids_param = ",".join(clip_ids)
-    poll_url = f"{api_url}/api/feed/?ids={ids_param}"
-
-    start = time.time()
-    print(f"\nPolling for completion (timeout: {timeout}s)...")
-
-    while time.time() - start < timeout:
-        try:
-            # Refresh token before each poll (cheap if using cookies)
-            auth_token, _ = get_auth_token()
-            headers = {
-                "Authorization": f"Bearer {auth_token}",
-                "Cookie": cookie,
-                "Device-Id": device_id,
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
-                "Referer": "https://suno.com/",
-                "Origin": "https://suno.com",
-                "Accept": "*/*",
-            }
-            resp = requests.get(poll_url, headers=headers, timeout=30)
-            if resp.status_code == 200:
-                clips = resp.json()
-                if isinstance(clips, list):
-                    statuses = [c.get("status", "unknown") for c in clips]
-                    print(f"  Status: {', '.join(statuses)}", end="\r")
-
-                    if all(s == "complete" for s in statuses):
-                        print(f"\n\nAll clips complete!")
-                        for clip in clips:
-                            print(
-                                f"  {clip['id']}: {clip.get('audio_url', 'no url yet')}"
-                            )
-                        return clips
-                    elif any(s == "error" for s in statuses):
-                        print(f"\n\nGeneration failed!")
-                        for clip in clips:
-                            if clip.get("status") == "error":
-                                print(
-                                    f"  {clip['id']}: {clip.get('metadata', {}).get('error_message', 'unknown error')}"
-                                )
-                        return clips
-            else:
-                print(f"  Poll error: {resp.status_code}")
-        except Exception as e:
-            print(f"  Poll exception: {e}")
-
-        time.sleep(10)
-
-    print(f"\nTimeout after {timeout}s. Check Suno dashboard for results.")
-    return None
-
-
-def parse_generation_clip_ids(filepath: str, gen_index: int = 0) -> list[str]:
-    """Extract clip IDs from the ## Generations section of a song markdown.
-
-    Args:
-        filepath: Path to the song markdown file.
-        gen_index: Which generation to extract (0 = most recent, 1 = second most recent, etc.)
-
-    Returns:
-        List of clip UUIDs found in the specified generation entry.
-    """
-    content = Path(filepath).read_text(encoding="utf-8")
-
-    # Find ## Generations section
-    gen_section = re.search(r"## Generations\s*\n(.*)", content, re.DOTALL)
-    if not gen_section:
-        return []
-
-    section_text = gen_section.group(1)
-
-    # Each generation entry starts with "- **timestamp** (gen `id`):"
-    # Collect all entries (split by top-level "- **")
-    entries = re.split(r"(?=^- \*\*)", section_text.strip(), flags=re.MULTILINE)
-    entries = [e.strip() for e in entries if e.strip()]
-
-    if gen_index >= len(entries):
-        return []
-
-    entry = entries[gen_index]
-
-    # Extract clip IDs from suno.com/song/{uuid} links
-    clip_ids = re.findall(r"suno\.com/song/([0-9a-f-]{36})", entry)
-    return clip_ids
-
-
-def check_status(filepath: str, no_download: bool = False, timeout: int = 60):
-    """Check the status of the most recent generation from a song file.
-
-    Parses clip IDs from the ## Generations section, queries the feed endpoint,
-    and optionally downloads completed clips that haven't been downloaded yet.
-    """
-    clip_ids = parse_generation_clip_ids(filepath)
-    if not clip_ids:
-        print("ERROR: No clip IDs found in ## Generations section")
-        print("  Has this song been generated yet?")
-        sys.exit(1)
-
-    print(f"Checking status for {len(clip_ids)} clip(s):")
-    for cid in clip_ids:
-        print(f"  {cid}")
-
-    auth_token, is_auto = get_auth_token()
-    api_url = os.environ.get("SUNO_API_URL", "https://studio-api-prod.suno.com")
-    device_id = os.environ.get("SUNO_DEVICE_ID", "")
-
-    if is_auto:
-        print("Using auto-refreshed token from cookies")
-    else:
-        token_info = check_token_expiry(auth_token)
-        if token_info["expired"]:
-            print("Cannot proceed with expired token.")
-            print("\nTo refresh:")
-            print("  Auto: scripts/set-suno-cookies 'your-cookies...'")
-            print("  Manual: scripts/set-suno-token")
-            sys.exit(1)
-
-    headers = {
-        "Authorization": f"Bearer {auth_token}",
-        "Device-Id": device_id,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
-        "Referer": "https://suno.com/",
-        "Origin": "https://suno.com",
-        "Accept": "*/*",
-    }
-
-    ids_param = ",".join(clip_ids)
-    poll_url = f"{api_url}/api/feed/?ids={ids_param}"
-
-    try:
-        resp = requests.get(poll_url, headers=headers, timeout=timeout)
-    except Exception as e:
-        print(f"ERROR: Request failed: {e}")
-        sys.exit(1)
-
-    if resp.status_code != 200:
-        print(f"ERROR: API returned {resp.status_code}")
-        print(f"Response: {resp.text[:500]}")
-        sys.exit(1)
-
-    clips = resp.json()
-    if not isinstance(clips, list):
-        print(f"ERROR: Unexpected response format: {type(clips)}")
-        sys.exit(1)
-
-    print(f"\nStatus:")
-    all_complete = True
-    for clip in clips:
-        status = clip.get("status", "unknown")
-        clip_id = clip.get("id", "unknown")
-        title = clip.get("title", "")
-        duration = clip.get("metadata", {}).get("duration", "?")
-        audio_url = clip.get("audio_url", "")
-
-        status_icon = {
-            "complete": "[OK]",
-            "submitted": "[..]",
-            "streaming": "[>>]",
-            "error": "[!!]",
-        }.get(status, "[??]")
-
-        print(f"  {status_icon} {clip_id[:8]}... — {status}")
-        if status == "complete":
-            print(f"       Duration: {duration}s")
-            if audio_url:
-                print(f"       Audio: {audio_url[:80]}...")
-        elif status == "error":
-            err_msg = clip.get("metadata", {}).get("error_message", "unknown error")
-            print(f"       Error: {err_msg}")
-            all_complete = False
+def record_songs(filepath, songs, provider="ace"):
+    lines = [f"- **{datetime.now():%Y-%m-%d %H:%M}** ({provider} MCP):"]
+    for index, song in enumerate(songs, 1):
+        if provider == "suno":
+            line = f"  - [Clip {index}](https://suno.com/song/{song['id']})"
         else:
-            all_complete = False
+            line = f"  - Clip {index}: `{song['id']}`"
+            if song.get("song_page"):
+                line += f" | [Listen]({song['song_page']})"
+        lines.append(line)
+    store_generation(filepath, "\n".join(lines))
 
-    # Download completed clips if not already downloaded
-    if all_complete and not no_download:
-        content = Path(filepath).read_text(encoding="utf-8")
-        song_slug = Path(filepath).stem
-        downloaded: dict[str, str] = {}
-        needs_download = False
 
-        for i, clip in enumerate(clips):
-            clip_id = clip.get("id", "")
-            # Check if already downloaded (has a .mp3 link in the markdown)
-            if clip_id and f"{clip_id[:8]}.mp3" not in content:
-                needs_download = True
-                local_path = download_clip(clip_id, song_slug, i + 1)
-                if local_path:
-                    downloaded[clip_id] = local_path
+def add_song_links(filepath, songs, downloaded):
+    path = Path(filepath)
+    content = path.read_text(encoding="utf-8")
+    for song in songs:
+        markers = (f"`{song['id']}`", f"suno.com/song/{song['id']})")
+        line = next((line for line in content.splitlines() if any(marker in line for marker in markers)), None)
+        if not line:
+            continue
+        updated = line
+        if song.get("song_page") and "[Listen](" not in line:
+            updated += f" | [Listen]({song['song_page']})"
+        if song["id"] in downloaded and ".mp3](" not in line:
+            local = downloaded[song["id"]]
+            updated += f" | [{local.name}]({os.path.relpath(local, path.parent)})"
+        content = content.replace(line, updated, 1)
+    path.write_text(content, encoding="utf-8")
 
-        if downloaded:
-            # Re-read content to update the clip lines with download paths
-            content = Path(filepath).read_text(encoding="utf-8")
-            for clip_id, local_path in downloaded.items():
-                rel_path = os.path.relpath(local_path, Path(filepath).parent)
-                # Find the line with this clip's suno link and append download link
-                old_pattern = f"(https://suno.com/song/{clip_id})"
-                new_pattern = f"(https://suno.com/song/{clip_id}) | [{Path(local_path).name}]({rel_path})"
-                content = content.replace(old_pattern, new_pattern)
-            Path(filepath).write_text(content, encoding="utf-8")
-            print(f"\nUpdated {filepath} with download links")
-        elif not needs_download:
-            print(f"\nAll clips already downloaded.")
-    elif not all_complete:
-        print(f"\nNot all clips are complete yet. Run --status again later.")
+
+async def call(session, name, args):
+    return tool_result(await session.call_tool(name, args))
+
+
+async def submit_song(session, provider, payload):
+    if provider == "suno" and "negative_style" in payload:
+        usage = await call(session, "account-usage", {})
+        if "controls.advanced" not in usage.get("features", []):
+            payload = {key: value for key, value in payload.items() if key != "negative_style"}
+            print("Advanced controls are unavailable; sending exclusions in the style only.", flush=True)
+
+    tool = "audio-create" if provider == "suno" else "create_song"
+    try:
+        return await call(session, tool, payload)
+    except MCPToolRejected:
+        raise
+    except Exception as exc:
+        key = f" (idempotency key {payload['idempotency_key']})" if provider == "suno" else ""
+        raise RuntimeError(f"Submission outcome is unknown{key}. Do not retry blindly; inspect your {provider} library.") from exc
+
+
+def songs_from(result):
+    if isinstance(result, list):
+        return result
+    songs = result.get("songs", [])
+    return songs if isinstance(songs, list) else []
+
+
+async def suno_status(session, ids, timeout, poll):
+    deadline = time.monotonic() + timeout
+    while True:
+        songs = []
+        for clip_id in ids:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Polling timed out; resume with --status")
+            song = await asyncio.wait_for(call(session, "audio-retrieve", {"id": clip_id}), remaining)
+            songs.append(song)
+            print(f"  {clip_id}: {song.get('status', 'unknown')}", flush=True)
+        if not poll or all(s.get("status") in ("complete", "error", "failed") for s in songs):
+            return songs
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Polling timed out; resume with --status")
+        await asyncio.sleep(min(10, remaining))
+
+
+async def suno_download(session, songs, filepath):
+    import requests
+    downloaded = {}
+    with requests.Session() as client:
+        for index, song in enumerate(songs, 1):
+            if song.get("status") != "complete":
+                continue
+            result = await call(session, "audio-download", {"id": song["id"], "format": "mp3"})
+            if result.get("requires_credit"):
+                print(f"  {song['id']}: download requires a credit; not spending it")
+                continue
+            url = result.get("download_url") or result.get("url")
+            if not url:
+                print(f"  {song['id']}: no download URL returned")
+                continue
+            target = ROOT / "downloads" / f"{Path(filepath).stem}-clip{index}-{song['id'][:8]}.mp3"
+            download_file(client, url, target)
+            downloaded[song["id"]] = target
+            print(f"  Saved: {target}")
+    return downloaded
+
+
+async def ace_status(session, ids, timeout, poll):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Polling timed out; resume with --status")
+        result = await asyncio.wait_for(call(session, "get_song", {"ids": ids}), remaining)
+        songs = songs_from(result)
+        if {s.get("id") for s in songs} != set(ids):
+            raise RuntimeError("ACE Music did not return all recorded song IDs")
+        for song in songs:
+            print(f"  {song.get('id')}: {song.get('status', 'unknown')}", flush=True)
+        if not poll or all(s.get("status") in ("ready", "failed") for s in songs):
+            return songs
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Polling timed out; resume with --status")
+        await asyncio.sleep(min(25, remaining))
+
+
+async def ace_download(session, songs, filepath, timeout):
+    import requests
+    downloaded = {}
+    deadline = time.monotonic() + timeout
+    with requests.Session() as client:
+        for index, song in enumerate(songs, 1):
+            if song.get("status") != "ready":
+                continue
+            while True:
+                result = await call(session, "download_song", {"id": song["id"], "format": "mp3"})
+                url = result.get("download_url") or result.get("url")
+                if url:
+                    target = ROOT / "downloads" / f"{Path(filepath).stem}-ace-clip{index}-{song['id'][:11]}.mp3"
+                    download_file(client, url, target)
+                    downloaded[song["id"]] = target
+                    print(f"  Saved: {target}")
+                    break
+                if result.get("status") != "preparing":
+                    raise RuntimeError(f"ACE Music did not provide an MP3 download: {result}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Download preparation timed out; resume with --status")
+                await asyncio.sleep(min(5, remaining))
+    return downloaded
+
+
+async def run_online(args):
+    try:
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.auth import OAuthClientProvider
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.shared.auth import OAuthClientMetadata
+    except ImportError as exc:
+        raise RuntimeError("Install the MCP SDK: python -m pip install -r requirements.txt") from exc
+    login = Login()
+    metadata = OAuthClientMetadata(redirect_uris=[f"http://127.0.0.1:{CALLBACK_PORT}/callback"],
+                                   client_name="suno-generate", token_endpoint_auth_method="none")
+    auth = OAuthClientProvider(SERVERS[args.provider], metadata, OAuthStorage(args.provider),
+                               login.redirect, login.callback, timeout=300)
+    try:
+        async with httpx.AsyncClient(auth=auth, follow_redirects=True, timeout=300) as client:
+            async with streamable_http_client(SERVERS[args.provider], http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    if args.list_tools:
+                        result = await session.list_tools()
+                        for tool in result.tools:
+                            print(f"{tool.name}\n{json.dumps(tool.inputSchema, indent=2)}")
+                        return
+                    if args.provider == "suno":
+                        if args.status:
+                            ids = recorded_ids(args.song_file, "suno")
+                            if not ids:
+                                raise RuntimeError("No Suno clip links found in ## Generations")
+                        else:
+                            key = str(uuid.uuid4())
+                            payload = suno_arguments(parse_song_md(args.song_file), args.model, key)
+                            result = await submit_song(session, "suno", payload)
+                            ids = result.get("clip_ids", [])
+                            if not ids:
+                                raise RuntimeError(f"Submission returned no clip IDs (idempotency key {key}); inspect your Suno library before retrying")
+                            record_songs(args.song_file, [{"id": clip_id} for clip_id in ids], "suno")
+                            print(f"Recorded clip IDs: {', '.join(ids)}")
+                            if args.no_poll:
+                                return
+                        songs = await suno_status(session, ids, args.poll_timeout, not args.status)
+                        downloaded = {} if args.no_download else await suno_download(session, songs, args.song_file)
+                        add_song_links(args.song_file, songs, downloaded)
+                        return
+                    if args.status:
+                        ids = recorded_ids(args.song_file, "ace")
+                        if not ids:
+                            raise RuntimeError("No ACE MCP song IDs found in ## Generations; REST task IDs and old Suno links cannot be queried through ACE MCP")
+                    else:
+                        payload = ace_arguments(parse_song_md(args.song_file), args.model)
+                        result = await submit_song(session, "ace", payload)
+                        songs = songs_from(result)
+                        if not songs or not all(song.get("id") for song in songs):
+                            raise RuntimeError("Submission returned no song IDs; inspect recent songs in ACE Music before retrying")
+                        record_songs(args.song_file, songs)
+                        ids = [song["id"] for song in songs]
+                        print(f"Recorded song IDs: {', '.join(ids)}")
+                        if args.no_poll:
+                            return
+                    songs = await ace_status(session, ids, args.poll_timeout, not args.status)
+                    add_song_links(args.song_file, songs, {})
+                    downloaded = {} if args.no_download else await ace_download(session, songs, args.song_file, args.poll_timeout)
+                    if downloaded:
+                        add_song_links(args.song_file, songs, downloaded)
+    finally:
+        await login.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Generate Suno tracks from song markdown files. Also supports --keep-alive for automatic token maintenance (inspired by SunoAI-API/Suno-API)."
-    )
-    parser.add_argument(
-        "song_file",
-        nargs="?",
-        default=None,
-        help="Path to song .md file (not needed for --keep-alive or --status on a prior gen)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be sent without calling API",
-    )
-    parser.add_argument(
-        "--status",
-        action="store_true",
-        help="Check status of the most recent generation (no new submission)",
-    )
-    parser.add_argument(
-        "--no-poll", action="store_true", help="Don't poll for completion"
-    )
-    parser.add_argument(
-        "--no-download",
-        action="store_true",
-        help="Don't download mp3s after completion",
-    )
-    parser.add_argument(
-        "--poll-timeout",
-        type=int,
-        default=600,
-        help="Polling timeout in seconds (default: 600)",
-    )
-    parser.add_argument(
-        "--keep-alive",
-        action="store_true",
-        help="Run automatic token maintenance and keep-alive loop (no song needed). Implements proactive Clerk JWT refresh like Suno-API.",
-    )
-    parser.add_argument(
-        "--keep-interval",
-        type=int,
-        default=5,
-        help="Refresh interval seconds for --keep-alive (default: 5, matching server-style keep-alive)",
-    )
-    parser.add_argument(
-        "--version",
-        "--model",
-        dest="model_version",
-        default=None,
-        help="Suno model version (e.g. v5.5, v5, v4.5+, v4.5, chirp-fenix, crow). Overrides SUNO_MODEL. Default: v5 (chirp-crow)",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("song_file", nargs="?", help="Song markdown file")
+    parser.add_argument("--provider", choices=SERVERS, default="suno", help="MCP provider (default: suno)")
+    parser.add_argument("--list-tools", action="store_true", help="List provider tools and input schemas")
+    parser.add_argument("--dry-run", action="store_true", help="Show generation arguments without network access")
+    parser.add_argument("--status", action="store_true", help="Check the newest recorded generation")
+    parser.add_argument("--no-poll", action="store_true", help="Record IDs without waiting for completion")
+    parser.add_argument("--no-download", action="store_true", help="Do not download completed MP3s")
+    parser.add_argument("--poll-timeout", type=float, default=600, help="Polling timeout in seconds (default: 600)")
+    parser.add_argument("--version", "--model", dest="model", help="Provider model label (default: account setting)")
     args = parser.parse_args()
-
-    load_env()
-
-    if args.keep_alive:
-        keep_alive_loop(interval_seconds=args.keep_interval)
+    if args.poll_timeout <= 0:
+        parser.error("--poll-timeout must be positive")
+    if not args.list_tools and not args.song_file:
+        parser.error("song_file is required unless using --list-tools")
+    if args.dry_run:
+        if args.list_tools or args.status:
+            parser.error("--dry-run requires a song and cannot be combined with --list-tools or --status")
+        song = parse_song_md(args.song_file)
+        if args.provider == "ace":
+            print(json.dumps({"tool": "create_song", "arguments": ace_arguments(song, args.model)}, indent=2, ensure_ascii=False))
+        else:
+            print(json.dumps({"tool": "audio-create", "arguments": suno_arguments(song, args.model, "<new idempotency key>")}, indent=2, ensure_ascii=False))
         return
+    asyncio.run(run_online(args))
 
-    if not args.song_file:
-        parser.error("song_file is required (unless using --keep-alive)")
 
-    if not Path(args.song_file).exists():
-        print(f"ERROR: File not found: {args.song_file}")
-        sys.exit(1)
-
-    # Status check mode -- query existing generation, don't submit new one
-    if args.status:
-        check_status(args.song_file, no_download=args.no_download)
-        return
-
-    print(f"Parsing: {args.song_file}")
-    song = parse_song_md(args.song_file)
-    print(f"  Title: {song['title']}")
-    print(f"  BPM: {song['bpm']}")
-    print(f"  Tags length: {len(song['tags'])} chars")
-    print(f"  Lyrics length: {len(song['prompt'])} chars")
-
-    result = submit_to_suno(song, dry_run=args.dry_run, model_version=args.model_version)
-
-    if not args.dry_run and "id" in result:
-        clips = result.get("clips", [])
-        clip_ids = [c["id"] for c in clips]
-        downloaded: dict[str, str] = {}
-
-        # Poll for completion
-        completed_clips = None
-        if clip_ids and not args.no_poll:
-            completed_clips = poll_status(
-                result["id"], clip_ids, timeout=args.poll_timeout
-            )
-
-        # Download mp3s if polling succeeded
-        if completed_clips and not args.no_download:
-            song_slug = Path(args.song_file).stem
-            print(f"\nDownloading completed clips...")
-            for i, clip in enumerate(completed_clips):
-                if clip.get("status") == "complete":
-                    local_path = download_clip(clip["id"], song_slug, i + 1)
-                    if local_path:
-                        downloaded[clip["id"]] = local_path
-
-        # Update markdown with links (and download paths if available)
-        if clips:
-            append_generation_links(args.song_file, result["id"], clips, downloaded)
+def error_messages(exc):
+    children = getattr(exc, "exceptions", None)
+    if children is None:
+        yield str(exc) or type(exc).__name__
+    else:
+        for child in children:
+            yield from error_messages(child)
+    if exc.__cause__ is not None:
+        yield from error_messages(exc.__cause__)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        if not isinstance(exc, (OSError, ValueError, RuntimeError, TimeoutError)) and not hasattr(exc, "exceptions"):
+            raise
+        for message in dict.fromkeys(error_messages(exc)):
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(1)
