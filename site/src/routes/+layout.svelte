@@ -75,7 +75,7 @@
 					{/if}
 				</button>
 				<a
-	href="https://github.com/Niller2005/suno"
+	href="https://github.com/flupapp/suno"
 	target="_blank"
 	rel="noopener noreferrer"
 	aria-label="GitHub repository"

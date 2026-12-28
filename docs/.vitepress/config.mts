@@ -91,7 +91,7 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: "github", link: "https://github.com/Niller2005/suno" },
+      { icon: "github", link: "https://github.com/flupapp/suno" },
     ],
 
     footer: {
